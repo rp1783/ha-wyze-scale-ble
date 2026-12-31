@@ -29,6 +29,7 @@ from .protocol import (
     ScaleMessage,
     build_frame,
     decode_measurement_record,
+    decode_offline_records,
     parse_frame,
     xxtea2_decrypt,
     xxtea2_encrypt,
@@ -71,6 +72,7 @@ class WyzeScaleManager:
         self.device_key = bytes.fromhex(device_key) if device_key else None
         creds = _load_cloud_credentials(hass)
         self.cloud: WyzeCloudClient | None = WyzeCloudClient(*creds) if creds else None
+        self._cloud_device_id: str | None = None
         self._load_saved_device_key()
 
         self.live_weight_kg: float | None = None
@@ -173,6 +175,28 @@ class WyzeScaleManager:
                 f"Wyze Scale handshake {self.address}",
             )
 
+    def _resolve_cloud_device_id(self) -> str:
+        """Resolve the Wyze cloud device_id for this scale's BLE address."""
+        if self._cloud_device_id is not None:
+            return self._cloud_device_id
+        mac_hex = self.address.replace(":", "").upper()
+        if self.cloud is not None:
+            try:
+                found = self.cloud.find_scale_device_id(mac_hex)
+                if found:
+                    self._cloud_device_id = found
+                    _LOGGER.info("Resolved Wyze cloud device_id: %s", found)
+                    return found
+            except Exception:
+                _LOGGER.debug(
+                    "Could not resolve Wyze cloud device_id via object list; "
+                    "falling back to %s prefix",
+                    WYZE_DEVICE_ID_PREFIX,
+                    exc_info=True,
+                )
+        self._cloud_device_id = WYZE_DEVICE_ID_PREFIX + mac_hex
+        return self._cloud_device_id
+
     async def _async_start_handshake(self) -> None:
         """Send A9FA: random nonce (local-key auth) or cloud bind token.
 
@@ -190,7 +214,9 @@ class WyzeScaleManager:
                 _LOGGER.info("Using local device key for fast auth")
             elif self.cloud is not None:
                 try:
-                    device_id = WYZE_DEVICE_ID_PREFIX + self.address.replace(":", "").upper()
+                    device_id = await self.hass.async_add_executor_job(
+                        self._resolve_cloud_device_id
+                    )
                     self.bind_token = await self.hass.async_add_executor_job(
                         self.cloud.get_bind_token, device_id
                     )
@@ -242,7 +268,9 @@ class WyzeScaleManager:
         if r1e is None or self.cloud is None:
             return
         try:
-            device_id = WYZE_DEVICE_ID_PREFIX + self.address.replace(":", "").upper()
+            device_id = await self.hass.async_add_executor_job(
+                self._resolve_cloud_device_id
+            )
             _LOGGER.info("Provisioning device key via Wyze cloud (check_device_token)")
             a9fc_payload, device_key = await self.hass.async_add_executor_job(
                 self.cloud.check_device_token, device_id, r1e, r2
@@ -330,11 +358,14 @@ class WyzeScaleManager:
                 )
         elif message.message_type is MessageType.OFFLINE_DATA:
             # A931: stored measurement history (offline weigh-ins).
-            self._parse_offline_records(message.data)
-            self.hass.async_create_task(
-                self._async_ack(CMD.GET_OFFLINE_DATA),
-                f"Wyze Scale ack A931 {self.address}",
-            )
+            # An empty A931 signals end-of-history; acking it causes an
+            # infinite ack loop with the scale.
+            if message.data:
+                self._parse_offline_records(message.data)
+                self.hass.async_create_task(
+                    self._async_ack(CMD.GET_OFFLINE_DATA),
+                    f"Wyze Scale ack A931 {self.address}",
+                )
         elif message.message_type is MessageType.LIVE_WEIGHT:
             self.live_weight_kg = message.weight_kg
         elif message.message_type is MessageType.STABLE_WEIGHT:
@@ -465,30 +496,25 @@ class WyzeScaleManager:
     def _parse_offline_records(self, data: bytes) -> None:
         """Parse A931/A942 offline history records into measurements.
 
-        A931 payload: 4-byte header (0000 + count) then 35-byte records:
+        A931 payload: 3- or 4-byte header (0000 + count) then 35-byte records:
         type[1] weight_be16 impedance[8] user sex age height time_be32
         right_time body_building data_shape fat_be16 muscle_be16 bone
         water_be16 protein_be16 (encrypted impedance u32).
         """
-        offset = 4 if len(data) >= 4 and data[0:2] == b"\x00\x00" else 2
-        count = 0
-        while offset + 35 <= len(data):
-            record = data[offset : offset + 35]
-            if record[0] == 1:
-                try:
-                    measurement = decode_measurement_record(record)
-                    self.last_measurement = measurement
-                    self.weight_kg = measurement["weight_kg"]
-                    self.live_weight_kg = measurement["weight_kg"]
-                    count += 1
-                    _LOGGER.info("WHSCL1 offline measurement: %s", measurement)
-                except Exception:
-                    _LOGGER.exception(
-                        "Failed to decode offline record: %s", record.hex()
-                    )
-            offset += 35
-        if count:
-            _LOGGER.info("Parsed %d offline measurement(s)", count)
+        try:
+            measurements = decode_offline_records(data)
+        except Exception:
+            _LOGGER.exception("Failed to decode offline records: %s", data.hex())
+            return
+
+        for measurement in measurements:
+            self.last_measurement = measurement
+            self.weight_kg = measurement["weight_kg"]
+            self.live_weight_kg = measurement["weight_kg"]
+            _LOGGER.info("WHSCL1 offline measurement: %s", measurement)
+
+        if measurements:
+            _LOGGER.info("Parsed %d offline measurement(s)", len(measurements))
             for listener in tuple(self._listeners):
                 listener()
 

@@ -26,10 +26,14 @@ import uuid
 _LOGGER = logging.getLogger(__name__)
 
 AUTH_URL = "https://auth-prod.api.wyze.com/api/user/login"
+OBJECT_LIST_URL = "https://api.wyzecam.com/app/v2/home_page/get_object_list"
 SCALE_SERVICE_URL = "https://wyze-scale-service.wyzecam.com"
 APP_ID = "9319141212m2ik"
+APP_NAME = "com.hualai"
 APP_SECRET = "wyze_app_secret_key_132"
 APP_VERSION = "2.19.14"
+SC = "9f275790cab94a72ad206c8876429f3c"
+SV = "9d74946e652647e9b6c9d59326aef104"
 GET_TOKEN_ID = 101
 CHECK_TOKEN_ID = 201
 
@@ -138,6 +142,55 @@ class WyzeCloudClient:
                 self._login()
                 return self._post(path, payload)
             raise
+
+    def find_scale_device_id(self, mac_hex: str) -> str | None:
+        """Look up the scale's cloud device_id (e.g. JA.SC.<MAC> or JA.SC2.<MAC>).
+
+        Different WHSCL1 hardware revisions use different Wyze cloud prefixes
+        (such as JA.SC. vs JA.SC2.). Querying the account's device list lets us
+        match the scale's BLE MAC to its exact cloud device_id instead of
+        guessing a single prefix.
+        """
+        target = mac_hex.replace(":", "").upper()
+        access_token = self._token()
+        payload = {
+            "phone_id": self._phone_id,
+            "app_name": APP_NAME,
+            "app_version": APP_VERSION,
+            "sc": SC,
+            "sv": SV,
+            "app_ver": f"{APP_NAME}___{APP_VERSION}",
+            "ts": round(time.time() * 1000),
+            "access_token": access_token,
+            "phone_system_type": "2",
+        }
+        req = urllib.request.Request(
+            OBJECT_LIST_URL,
+            data=json.dumps(payload).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": "wyze-sdk-2.3.8",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as response:
+                resp = json.load(response)
+        except urllib.error.HTTPError as err:
+            if err.code == 401 and self._access_token:
+                self._access_token = None
+                self._login()
+                return self.find_scale_device_id(mac_hex)
+            raise
+
+        if str(resp.get("code")) != "1":
+            return None
+        for device in resp.get("data", {}).get("device_list", []):
+            device_mac = str(device.get("mac", ""))
+            upper = device_mac.upper()
+            if upper == target or upper.endswith(f".{target}"):
+                return device_mac
+        return None
 
     def get_bind_token(self, device_id: str) -> str:
         """Fetch a fresh bind token for the scale."""

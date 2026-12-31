@@ -193,6 +193,35 @@ def decode_measurement_record(record: bytes) -> dict:
     return result
 
 
+def decode_offline_records(data: bytes) -> list[dict]:
+    """Decode 35-byte measurement records from an A931 offline-data payload.
+
+    A931 payloads with a ``00 00`` prefix use either a 3-byte header
+    (``00 00 <count8>``, seen on JA.SC2 WHSCL1 hardware) or a 4-byte header
+    (``00 00 <count_be16>``). Payloads without ``00 00`` use a 2-byte header.
+    """
+    if len(data) < 35:
+        return []
+
+    if data[0:2] == b"\x00\x00":
+        if len(data) >= 38 and data[2] > 0 and data[3] == 1:
+            offset = 3
+        elif len(data) >= 39 and data[4] == 1:
+            offset = 4
+        else:
+            offset = 3
+    else:
+        offset = 2
+
+    records: list[dict] = []
+    while offset + 35 <= len(data):
+        record = data[offset : offset + 35]
+        if record[0] == 1:
+            records.append(decode_measurement_record(record))
+        offset += 35
+    return records
+
+
 DELTA = 0x9E3779B9
 
 
