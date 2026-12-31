@@ -14,7 +14,7 @@ Connects through Home Assistant's Bluetooth stack (including ESPHome Bluetooth p
 
 ## Supported device
 
-- Wyze Scale **WHSCL1** (original, BLE model) — advertises as `com.jiuan.BFSV21`
+- Wyze Scale **WHSCL1** (original, BLE model — both `JA.SC.` and `JA.SC2.` cloud revisions) — advertises as `com.jiuan.BFSV21`
 - Not compatible with Wyze Scale S / Scale X (different protocol)
 
 ## Installation
@@ -54,6 +54,7 @@ The scale requires a per-device key that is normally provisioned by the Wyze app
 4. **Delete the JSON credentials file.** Future weigh-ins use the stored device key only — no cloud access.
 
 > If you already have the Wyze app working, the scale may already be provisioned; the integration performs the same exchange.
+> If 2FA is enabled on your Wyze account, temporarily disable it for the one-time provisioning weigh-in and re-enable it once `/config/wyze_scale_ble_device_key.txt` is saved.
 
 ## How it works
 
